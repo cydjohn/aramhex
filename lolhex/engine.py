@@ -1153,6 +1153,8 @@ class Engine:
                      c.get("non_offer", 0), c.get("probe_skip", 0))
             if c.get("title_retry"):
                 log.info("这局短标题重读：次数=%d 完整匹配=%d", c["title_retry"], c.get("title_recovered", 0))
+            if c.get("title_upper"):
+                log.info("这局两行标题：补读上一行=%d 拼出名字=%d", c["title_upper"], c.get("title_wrapped", 0))
         det.cost = dict.fromkeys(c, 0)
 
     SHOTS_KEEP = 3
@@ -1221,7 +1223,7 @@ class Engine:
                     self._evaluation_revision += 1
                 # 卡片内容不变也可能移动或切换分辨率：保留评分，更新绘制坐标。
                 prev.update(texts=offer.texts, scores=offer.scores, boxes=offer.boxes, at=offer.at,
-                            padded=offer.padded, source=offer.source, observation=offer.observation,
+                            padded=offer.padded, raised=offer.raised, source=offer.source, observation=offer.observation,
                             pending_columns=offer.pending_columns, color_rejected=offer.color_rejected,
                             _scan_context=context)
                 return
@@ -1236,7 +1238,7 @@ class Engine:
                                             and prev and not prev["slots"][i] else now)
                             for i, s in enumerate(slots)]
             next_offer = {"slots": slots, "texts": offer.texts, "scores": offer.scores,
-                          "boxes": offer.boxes, "at": offer.at, "padded": offer.padded,
+                          "boxes": offer.boxes, "at": offer.at, "padded": offer.padded, "raised": offer.raised,
                           "source": offer.source, "observation": offer.observation,
                           "unread_since": unread_since, "pending_columns": offer.pending_columns,
                           "color_rejected": offer.color_rejected,

@@ -73,6 +73,11 @@ SHARD_NEAR = 80.0
 CARD_COUNTS = (3, 4)  # 四选一（测试服地图）：卡距、卡宽和标题高度与三选一相同，整组仍以屏幕中心对称
 # 读到半截名字时先换成另一种张数的位置试读（1.2.0）；这么多秒内没认出卡就换回原来的位置
 TRIAL_S = 3.0
+# 长名字（多见于英文）折成两行：最后一行留在原来的标题位置，多出来的一行在它上面。
+# 行距和字高按窗口高度算，量自四选一实机照片（「Take'em Down Down / Down」，约 0.0257 H）
+TITLE_LINE_H = 0.0257
+UPPER_HALF_H = 0.0135    # 补读上一行时，行中心上下各取这么多
+WRAPPED_MIN = 90.0       # 两行拼起来至少这么像才算，免得把图标、技能键 [W] 当成名字的一部分
 
 
 def _band(W: int, H: int) -> tuple[int, int, int, int]:
@@ -81,6 +86,32 @@ def _band(W: int, H: int) -> tuple[int, int, int, int]:
     half = min(0.5, (1.5 * CARD_SPACING_H + 0.11) * H / max(1, W))
     bx0, bx1 = min(BAND[0], 0.5 - half), max(BAND[2], 0.5 + half)
     return int(bx0 * W), int(BAND[1] * H), int(bx1 * W), int(BAND[3] * H)
+
+
+def _title_line(box, H: int, above: int = 0) -> tuple[int, int, int, int]:
+    """标题框（像素）里从最后一行往上数第 above 行的位置，左右和标题框一样，上下只留一行字高。"""
+    cy = (box[1] + box[3]) / 2 - above * TITLE_LINE_H * H
+    return box[0], max(0, round(cy - UPPER_HALF_H * H)), box[2], max(1, round(cy + UPPER_HALF_H * H))
+
+
+def _can_wrap(text: str) -> bool:
+    """有拉丁字母或假名的标题才可能是折行的长名字；中文名都很短，不为它多认一次字。"""
+    return any(ch.isascii() and ch.isalpha() or "\u3040" <= ch <= "\u30ff" for ch in unicodedata.normalize("NFKC", text))
+
+
+def _join_wrapped(matcher, upper: str, lower: str) -> tuple[str | None, float]:
+    """两行拼成一个名字。要够像，而且比只看任何一行都更像；对不上返回 (None, 0)。"""
+    if not upper.strip() or not lower.strip():
+        return None, 0.0
+    aid, score = matcher.match(f"{upper} {lower}")
+    if not aid or score < WRAPPED_MIN:
+        return None, 0.0
+    for line in (upper, lower):
+        alone, alone_score = matcher.match(line)
+        # 单看一行就已经是这个名字（另一行是图标、标签之类的字）：不算两行标题
+        if alone == aid and alone_score >= score:
+            return None, 0.0
+    return aid, score
 
 
 def _takes_upscale(fn) -> bool:
@@ -168,6 +199,8 @@ class Offer:
     group_changed: bool = False  # 整组三选一正在换牌，暂不发布旧卡混合组
     pending_columns: tuple[bool, ...] = ()  # 旧身份留作确认基准，界面不再画该列旧分数；长度同 slots
     color_rejected: tuple[bool, ...] = ()  # 保留各列拒绝原因，避免把颜色冲突归成认错字
+    # 各列标题上面还有（或可能有）一行字：标签要再往上让这么多屏幕像素，不然会盖住它、之后也读不到。0 = 不让
+    raised: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         n = len(self.slots)
@@ -682,6 +715,8 @@ class AugmentDetector:
                 chosen = self._pick_row(mapped, H)
                 if not strong(chosen):
                     return False
+                if cloud.feature("wrapped_title") and any(self._maybe_tail(ln.text) for ln, _, _ in chosen):
+                    return False  # 可能只是长名字的最后一行：上面那行还没认，继续完整认字
                 chosen.sort(key=lambda t: t[0].cx)
                 return self._calibration_candidate(chosen, W, H).valid()
             def plans(boxes):
@@ -700,6 +735,9 @@ class AugmentDetector:
             if aid:
                 bx = tuple(int(v / scale) for v in ln.box)
                 hits.append((TextLine(ln.text, ln.score, (bx[0] + x0, bx[1] + y0, bx[2] + x0, bx[3] + y0)), aid, sc))
+        wrapped: set[int] = set()
+        if cloud.feature("wrapped_title"):
+            hits, wrapped = self._join_wrapped_hits(lines, hits, H, scale, (x0, y0))
         self.cost["full_matches"] += len(hits)
         group = self._pick_row(hits, H)
         self._log_repeated_names(hits, group, W, H)
@@ -715,6 +753,8 @@ class AugmentDetector:
         group.sort(key=lambda t: t[0].cx)
         count, idx = self._layout_columns(group, W, H)
         slots, texts, scores, boxes = self._assign_columns(group, W, count=count, idx=idx)
+        two_line = {aid for ln, aid, _ in group if id(ln) in wrapped}
+        raised = tuple(round(TITLE_LINE_H * H) if s in two_line else 0 for s in slots)
         complete = len(group) == count
         if complete:
             if not self._calibrate(group, W, H):
@@ -731,11 +771,36 @@ class AugmentDetector:
         sboxes = [None if b is None else (b[0] + ox, b[1] + oy, b[2] + ox, b[3] + oy) for b in boxes]
         self._observation += 1
         offer = Offer(slots, texts, scores, sboxes, padded=complete,
-                      source="full", observation=self._observation)
+                      source="full", observation=self._observation, raised=raised)
         offer = self._stabilize(offer, [True] * count)
         log.debug("海克斯OCR source=full observation=%d raw=%r matches=%r scores=%r",
                   offer.observation, texts, slots, scores)
         return offer
+
+    def _maybe_tail(self, text: str) -> bool:
+        check = getattr(self.matcher, "maybe_tail", None)
+        return bool(check and check(text))
+
+    def _join_wrapped_hits(self, lines, hits, H, scale, offset):
+        """整块扫描里折成两行的标题：上下相邻、左右居中对齐、字高相近的两行拼起来是一个名字，
+        就换成一条匹配，位置按下面那行（和别的卡的标题同高，校准不受影响）。返回新的匹配和拼出来的那些行的 id。"""
+        placed = []
+        for ln in lines:
+            b = tuple(int(v / scale) + offset[j % 2] for j, v in enumerate(ln.box))
+            placed.append(TextLine(ln.text, ln.score, b))
+        joined, used = [], set()
+        for low in placed:
+            for up in placed:
+                if (not 0.6 * TITLE_LINE_H * H <= low.cy - up.cy <= 1.4 * TITLE_LINE_H * H
+                        or abs(low.cx - up.cx) > 0.02 * H or max(low.h, up.h) > 1.6 * max(1, min(low.h, up.h))):
+                    continue
+                aid, score = _join_wrapped(self.matcher, up.text, low.text)
+                if aid:
+                    joined.append((TextLine(f"{up.text} {low.text}", min(up.score, low.score), low.box), aid, score))
+                    used |= {up.box, low.box}
+        if not joined:
+            return hits, set()
+        return ([t for t in hits if t[0].box not in used] + joined), {id(t[0]) for t in joined}
 
     def _narrow_rows(self, W: int, H: int, y0: int, y1: int) -> tuple[int, int]:
         """整块扫描收窄后的上下边（像素），不超出原来的 y0–y1。本机校准过的标题上下各留 NARROW_MARGIN。"""
@@ -964,7 +1029,7 @@ class AugmentDetector:
     # ---------- 2. 已校准的轻量检查 ----------
 
     def strip_rect(self, win: Rect) -> Rect | None:
-        """三个标题框的外接矩形（屏幕坐标），只截这一条。"""
+        """三个标题框的外接矩形（屏幕坐标），只截这一条；上面多带一行，给折成两行的标题用。"""
         if not self.calibrated_for(win.width, win.height):
             return None
         pb = self.calibration.pixel_boxes(win.width, win.height)
@@ -976,7 +1041,32 @@ class AugmentDetector:
             if bounds:
                 x0, y0, x1, y1 = bounds
                 x0, x1 = max(0, x0), min(win.width, x1)
+        y0 = min(y0, min(_title_line(b, win.height, 1)[1] for b in pb))
         return Rect(win.left + x0, win.top + y0, x1 - x0, y1 - y0)
+
+    def _title_part(self, strip: np.ndarray, win: Rect) -> np.ndarray:
+        """窄带里标题框那一段（不含上面多带的一行）：上面有图标和本程序的标签，不能算标题变了。"""
+        region = self.strip_rect(win)
+        if region is None:
+            return strip
+        top = min(b[1] for b in self.calibration.pixel_boxes(win.width, win.height)) - (region.top - win.top)
+        return strip[top:] if 0 < top < strip.shape[0] else strip
+
+    def _upper_changed(self, strip: np.ndarray, win: Rect) -> bool:
+        """看过上一行的那几列，上一行变了没有（标签让开后露出字，也算变）。"""
+        watched = [(i, c["upper_fp"]) for i, c in enumerate(self._cells) if c and c.get("upper_fp") is not None]
+        region = self.strip_rect(win) if watched else None
+        if region is None:
+            return False
+        pb = self.calibration.pixel_boxes(win.width, win.height)
+        return any(fp_changed(old, fingerprint(self._line_crop(strip, pb[i], win, region)))
+                   for i, old in watched if i < len(pb))
+
+    @staticmethod
+    def _line_crop(strip, box, win, region, above=1):
+        a, b, c, d = _title_line(box, win.height, above)
+        sx, sy = region.left - win.left, region.top - win.top
+        return strip[max(0, b - sy):max(1, d - sy), max(0, a - sx):c - sx]
 
     IDLE_RECHECK_S = 1.0
 
@@ -1010,12 +1100,13 @@ class AugmentDetector:
                 self._end_trial(revert=True, why=f"{TRIAL_S:.0f} 秒内没认出")
                 return None
             self._fit_tracking()
-        fp = fingerprint(strip)
+            fp = fingerprint(self._title_part(strip, win))
+            upper_changed = self._upper_changed(strip, win)
         active = self._last_result is not None
         confirming = self._stable is not None and 0 < self._low_match_reads < self.low_match_reads
         due = any(c is None for c in self._cells) or (active and any(
             now-c["at"] >= self.recheck_seconds for c in self._cells))
-        if self._last_window == win and not fp_changed(self._last_fp, fp) and not due and not any(self._pending) and not confirming and self._group_target is None:
+        if self._last_window == win and not fp_changed(self._last_fp, fp) and not upper_changed and not due and not any(self._pending) and not confirming and self._group_target is None:
             self.cost["strip_cache"] += 1
             if self._non_offer_until > 0 and now < self._non_offer_until:
                 self._non_offer_until = now + NON_OFFER_HOLD_S  # 画面没变，还是那个碎片界面
@@ -1077,6 +1168,44 @@ class AugmentDetector:
         cells[i].update(text=text, conf=confidence, aid=aid, score=100.0)
         columns[i] = (True, aid, text, 100.0)
 
+    def _read_upper(self, matcher, cells, columns, uppers, lowers) -> None:
+        """标题折成两行时补读上一行。标题框里只有最后一行，有字却对不上名字，
+        或者正好是另一个更短的名字，才看上面；别的列要至少认出一张，定位错了、商店里的字不多读。"""
+        def known(i):
+            return bool(columns[i][1])
+        for i in columns:
+            read, aid, txt, sc = columns[i]
+            cell = cells[i]
+            if not read or cell.get("color_rejected") or not _can_wrap(txt):
+                continue
+            tail = getattr(matcher, "maybe_tail", None)
+            if aid and not (tail and tail(txt)):
+                continue
+            if not any(known(j) for j in columns if j != i):
+                continue
+            upper = uppers[i]
+            # 不管这次读没读到，标签都让开这一行：旧标签可能正盖着它，让开后指纹变了会再读
+            cell.update(upper_fp=fingerprint(upper), raised=True)
+            if int(upper.max(initial=0)) < 80:  # 全黑：没有字，或者被标签盖着
+                continue
+            text, conf = self.ocr.recognize(_resize(upper, REC_HEIGHT / max(1, upper.shape[0])))
+            self.cost["strip_ocr"] += 1
+            self.cost["title_upper"] = self.cost.get("title_upper", 0) + 1
+            if conf < GARBLED_CONF or len(text.strip()) < 2:
+                continue
+            whole, score = _join_wrapped(matcher, text, txt)
+            if not whole:
+                # 标题框上下留了空，上一行的下沿会伸进来，把这行读错（「Down」→「DWN」）：只留一行字高再读一次
+                txt, conf = self.ocr.recognize(_resize(lowers[i], REC_HEIGHT / max(1, lowers[i].shape[0])))
+                self.cost["strip_ocr"] += 1
+                whole, score = _join_wrapped(matcher, text, txt) if conf >= GARBLED_CONF else (None, 0.0)
+            if not whole:
+                continue
+            self.cost["title_wrapped"] = self.cost.get("title_wrapped", 0) + 1
+            text = f"{text} {txt}"
+            cell.update(text=text, aid=whole, score=score)
+            columns[i] = (True, whole, text, score)
+
     def _read_strip(self, strip: np.ndarray, win: Rect) -> Offer | None:
         # Snapshot every layout-sized piece of state together.  OCR runs outside the
         # lock, so a concurrent 3/4-card layout change must not leave this pass using
@@ -1114,11 +1243,14 @@ class AugmentDetector:
         now = time.monotonic()
         crops = [strip[y0-sy:y1-sy, x0-sx:x1-sx] for x0, y0, x1, y1 in pb]
         fingerprints = [fingerprint(crop) for crop in crops]
+        uppers = [self._line_crop(strip, box, win, region) for box in pb]
+        lowers = [self._line_crop(strip, box, win, region, 0) for box in pb]
         # 取快照：别的线程（换窗口、对局结束）随时可能 clear_tracking 把 self._cells 换成空的，
         # 这一轮全程按快照算，读完再写回；被清过就不写回旧读数
         # skipped：上一轮空闲时只读了别的列、这一列没读（1.3.1），不能当读过
         changed = [old is None or old.get("skipped", False) or fp_changed(old["fp"], fp)
-                   for old, fp in zip(cells, fingerprints)]
+                   or (old.get("upper_fp") is not None and fp_changed(old["upper_fp"], fingerprint(upper)))
+                   for old, fp, upper in zip(cells, fingerprints, uppers)]
         confirming = stable is not None and 0 < low_match_reads < self.low_match_reads
         urgent = any(changed) or any(pending) or confirming or group_target is not None
         # 1.3.1：对局里大部分时间没有三选一，以前标题条每读一次都认满三列（约占一个核的 20%）。
@@ -1193,6 +1325,8 @@ class AugmentDetector:
                 skip_rest = True
         if not skip_rest and not trial and group_target is None:
             self._retry_title(matcher, cells, columns, crops, calibration)
+        if not skip_rest and cloud.feature("wrapped_title"):
+            self._read_upper(matcher, cells, columns, uppers, lowers)
         for i, (x0, y0, x1, y1) in enumerate(pb):
             read, aid, txt, sc = columns[i]
             fresh.append(read)
@@ -1215,7 +1349,8 @@ class AugmentDetector:
             if any(fresh):
                 self._observation += 1
             offer = Offer(slots, texts, scores, boxes, padded=True, source="strip", observation=self._observation,
-                          color_rejected=tuple(cell.get("color_rejected", False) for cell in cells))
+                          color_rejected=tuple(cell.get("color_rejected", False) for cell in cells),
+                          raised=tuple(round(TITLE_LINE_H * win.height) if cell.get("raised") else 0 for cell in cells))
             self._mark_display_pending(offer, fresh)
             garbled = sum(1 for i, read in enumerate(fresh) if read and not slots[i]
                           and len(texts[i].strip()) >= 2 and cells[i]["conf"] >= GARBLED_CONF)

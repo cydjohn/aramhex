@@ -139,6 +139,7 @@ pwsh -NoProfile -File packaging\package.ps1 -Dist <正式程序目录> -Version 
 ### 1.3.3 识别与更新
 
 - 空闲标题判空、按需验色、短标题补读、慢整扫后及时复查分别由 `features.idle_title_probe`、`features.lazy_card_color`、`features.short_title_retry`、`features.slow_scan_resume` 控制，默认开启。短字只提示重读，不参与全局模糊匹配。待确认和换牌仍需独立观察。
+- 折成两行的长名字（英文「Take'em Down Down / Down」）由 `features.wrapped_title` 控制，默认开启。标题框里只有最后一行，对不上名字、或正好是另一个更短的名字（「Stats!」）时，补读上面那行再拼起来认；这类列的标签往上让一行，不盖住第一行。`false` 退回只认一行。
 - 统计每次检查重新取线路。先核对正式清单，已启用的内置主站优先确认清单，下载按当轮站点顺序。额外镜像仅首条参与加速，期数、路径、分段和文件记录必须一致。缺包或损坏时回清单来源。检查期间配置变化从下一轮开始生效。
 - 内置官方资料的两个文件按 static、hero 顺序合并计算 SHA-256，更新 `data/official.py` 中的 `BUNDLED_SHA256` 与 `BUNDLED_REVISION`。两文件不匹配时仍按 0 处理，在线检查可更新。
 - 可选的 `assistant_routes` 按用途排列模块提供的代号，网页入口独立。版本 1 最长 30 天，到期恢复默认。版本 2 是长期策略，必须包含完整的 `routes` 和 `no_fallback` 列表。单站用途必须恰好列一个站点，禁用该用途的额外镜像和自动回退。配置入口始终保留内置恢复站。

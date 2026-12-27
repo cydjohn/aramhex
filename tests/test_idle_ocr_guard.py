@@ -86,7 +86,8 @@ def test_new_title_signal_bypasses_gate_on_the_next_tick(monkeypatch):
     det, ocr, clock, rect, strip = setup(monkeypatch)
     det.check_strip(strip, rect)
     clock[0] += .3
-    strip[8:15, 20:80] = (140, 180, 210)
+    top = strip.shape[0] - det._title_part(strip, rect).shape[0]  # 标题框上面还多截了一行
+    strip[top+8:top+15, 20:80] = (140, 180, 210)
     det.check_strip(strip, rect)
     assert ocr.calls > 3 and det.cost.get("idle_skipped", 0) == 0
 

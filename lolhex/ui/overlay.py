@@ -246,7 +246,7 @@ class BadgeLayer(_Layer):
             return
         self._place(self.band(rect, offer.get("boxes")), hwnd, target_h=rect.height)
         # 内容不变时不重画；单列刷新只更新显示变化的标签，避免另外两张一起闪。
-        geometry = (offer.get("boxes"), offer.get("padded"), self.origin.x(), self.origin.y(),
+        geometry = (offer.get("boxes"), offer.get("padded"), offer.get("raised"), self.origin.x(), self.origin.y(),
                     self.target_h, round(self._scale(), 3), self.size())
         cards = {}
         factor = _unit(self.target_h) / self._scale()
@@ -346,7 +346,10 @@ class BadgeLayer(_Layer):
             yc = ((box[1] + box[3]) / 2 - oy) / unit
             items.append((r, label, color, lines, cx, w, h, y0, yc))
         result = []
+        raised = offer.get("raised") or ()
         for r, label, color, lines, cx, w, h, y0, yc in items:
+            # 标题折成两行（或可能是）：上面那行也要露出来，不然看不到，识别也读不到
+            up = raised[r["index"]] / unit if r["index"] < len(raised) else 0.0
             if below:  # 描述文字下面、卡片底边上面那块空白
                 rect = QRect(int(cx - w / 2), int(yc + BOTTOM_EDGE - h), int(w), int(h))
             else:  # 默认放在标题正上方（压在海克斯图标下半部分）：不挡名字、描述和下方的刷新按钮
@@ -354,9 +357,11 @@ class BadgeLayer(_Layer):
                 # 保留 4 个基准像素的文字间距，小标题框不强行下移到文字里。
                 title_pad = (boxes[r["index"]][3] - boxes[r["index"]][1]) / unit * 2 / 9
                 shift = min(12.0, max(0.0, title_pad)) if offer.get("padded") else 0.0
-                rect = QRect(int(cx - w / 2), int(y0 - 4 + shift - h), int(w), int(h))
+                rect = QRect(int(cx - w / 2), int(y0 - 4 + shift - up - h), int(w), int(h))
             hint = r.get("item_hint")
             hr = self._item_hint_rect(hint, cx, y0, yc, rect, below, snap.get("settings", {}).get("show_winrate", True)) if hint else None
+            if hr is not None and below and hr.top() < y0:
+                hr.translate(0, -int(up))
             result.append((r, label, color, lines, rect, hr, cx, y0, yc))
         return result
 

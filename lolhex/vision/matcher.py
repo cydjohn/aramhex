@@ -68,6 +68,16 @@ class NameMatcher:
                 if len(k) >= 2 and k not in owners and k not in skip and not any(k in name for name in owners):
                     claims.setdefault(k, set()).add(aid)
         self._folded.update({k: next(iter(ids)) for k, ids in claims.items() if len(ids) == 1})
+        # 长名字最后几个词正好是另一个名字（「Stats on Stats on Stats!」和「Stats!」）：标题折成两行时
+        # 只读到最后一行会认错，检测器据此再看上面那行。只有按空格折行的名字才会这样
+        self._tails: set[str] = set()
+        for i, ns in names.items():
+            for n in ([ns] if isinstance(ns, str) else ns):
+                words = (n or "").split()
+                for k in range(1, len(words)):
+                    tail = normalize(" ".join(words[k:]))
+                    if owners.get(tail.translate(self._trad), {i}) - {i}:
+                        self._tails.add(tail)
         # 去掉标点后同名、一张带感叹号一张不带的（国服「罪恶快感」1322 和「罪恶快感！」3004）
         self._bang_pair = {k for k in owners if len({self._bangs[i] for i in self._positions.get(k, ())}) == 2}
 
@@ -128,6 +138,10 @@ class NameMatcher:
         partial_ratio（「棱彩阶恶趣味」对「恶趣味」），不能当作完全对上。"""
         hits = self._positions.get(normalize(text))
         return self._pick(hits[0], text) if hits else None
+
+    def maybe_tail(self, text: str) -> bool:
+        """读到的是不是也可能是某个更长名字的最后一行。"""
+        return normalize(text) in self._tails
 
     def _pick(self, pos: int, text: str) -> str:
         """去掉标点后同名的几个海克斯（4.0「罪恶快感！」和老的「罪恶快感」）：按有没有感叹号分。"""
