@@ -180,6 +180,32 @@ def _cards(slots) -> str:
     return "四张" if len(slots) == 4 else "三张"
 
 
+def advice_text(slots: list[dict], best: dict | None, hero_id: str | None) -> str:
+    """一句话推荐。slots 是 evaluate 的各张卡；best 换成别的卡（strategy.py）时用同一套说法。"""
+    scored = [r for r in slots if r["score"] is not None]
+    passed = [r for r in scored if r is not best and r.get("thin") and best is not None and r["score"] > best["score"]]
+    if best is None:
+        advice = "暂无可靠数据，请自行判断"
+    elif len(slots) in (3, 4) and len(scored) == len(slots) and all(r.get("sample_warning") for r in scored):
+        advice = f"{_cards(slots)}样本都偏少，「{best.get('name')}」相对好一点，仅供参考"
+    elif best.get("sample_warning"):
+        advice = f"「{best.get('name')}」样本偏少，相对好一点，仅供参考"
+    elif len(scored) == len(slots) and all(r["score"] < REROLL_BELOW for r in scored):
+        advice = f"{_cards(slots)}都不理想，可考虑刷新；非要选就拿「{best.get('name')}」"
+    else:
+        advice = f"首选「{best.get('name')}」"
+        if passed:
+            advice += "；" + "、".join(f"「{r.get('name')}」胜率虽高但" +
+                                      {"too_few": "样本太少，不可信"}.get(r["thin"], "样本偏少") for r in passed)
+    if best is not None and best.get("basis") == "pbe":
+        advice += "（测试服数据）"
+    if best is not None and best.get("basis") == "tier_only":
+        advice += "（没有胜率数据，按官方层级）"
+    if not hero_id:
+        advice += "（未识别英雄，按全英雄数据）"
+    return advice
+
+
 def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) -> dict:
     # 重算也会由界面点击触发；网络更新交给 Engine 的后台预取。
     hero = store.hero(hero_id, allow_network=False) if hero_id else None
@@ -325,7 +351,6 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
 
     pool = [r for r in scored if not r.get("thin")] or scored
     best = max(pool, key=lambda r: r["score"]) if pool else None
-    passed = [r for r in scored if r is not best and r.get("thin") and best is not None and r["score"] > best["score"]]
     for r in scored:
         if r is best:
             r["verdict"] = "best"
@@ -336,26 +361,7 @@ def evaluate(store, hero_id: str | None, slots: list[str | None], k: int = 300) 
         else:
             r["verdict"] = "ok"
 
-    if best is None:
-        advice = "暂无可靠数据，请自行判断"
-    elif len(slots) in (3, 4) and len(scored) == len(slots) and all(r.get("sample_warning") for r in scored):
-        advice = f"{_cards(slots)}样本都偏少，「{best.get('name')}」相对好一点，仅供参考"
-    elif best.get("sample_warning"):
-        advice = f"「{best.get('name')}」样本偏少，相对好一点，仅供参考"
-    elif len(scored) == len(slots) and all(r["score"] < REROLL_BELOW for r in scored):
-        advice = f"{_cards(slots)}都不理想，可考虑刷新；非要选就拿「{best.get('name')}」"
-    else:
-        advice = f"首选「{best.get('name')}」"
-        if passed:
-            advice += "；" + "、".join(f"「{r.get('name')}」胜率虽高但" +
-                                      {"too_few": "样本太少，不可信"}.get(r["thin"], "样本偏少") for r in passed)
-    if best is not None and best.get("basis") == "pbe":
-        advice += "（测试服数据）"
-    if best is not None and best.get("basis") == "tier_only":
-        advice += "（没有胜率数据，按官方层级）"
-    if not hero_id:
-        advice += "（未识别英雄，按全英雄数据）"
-
+    advice = advice_text(results, best, hero_id)
     pentakill = pentakill_rates(store, hero_id) if any(a in PENTAKILL for a in slots if a) else None
     return {
         "hero_id": hero_id,

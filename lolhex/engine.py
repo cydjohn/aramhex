@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cloud, i18n, recommend
+from . import cloud, i18n, recommend, strategy
 from .config import Settings, app_home
 from .data.public import PublicStore
 from .data.store import DataStore
@@ -37,6 +37,7 @@ AUTO_IDLE_MAX_MS = 1200
 # RapidOCR 检测前会先给小图四周补边，补完的短边已经超过这个上限，所以实际按原尺寸检测。
 # 1.3.1 复核：以前写 2.0，实测 720p–1440p 也都没放大，各语言称号条照样认得出，改成 1.0 让写的和做的一致
 SMALL_DETECT_UPSCALE = 1.0
+BIND_SLOTS = ("Q", "W", "E", "R")
 PRIORITY_CN = {"normal": "正常", "below_normal": "低于正常", "lowest": "最低一档"}
 
 
@@ -172,6 +173,8 @@ def _slot_log(offer: dict, i: int, slot: dict) -> str:
 
 
 class Engine:
+    strategy = strategy.Strategy(loader=lambda: None)  # 没接策略模块时的替身，原样返回；__init__ 换成真的
+
     def __init__(self, settings: Settings, home: Path | None = None, store: DataStore | None = None):
         self.settings = settings
         self.home = home or app_home()
@@ -215,6 +218,20 @@ class Engine:
             "vision": {"status": "idle", "calibrated": False, "last_scan": None, "blank": False},
             "offer": None, "evaluation": None,
             "champ_select": None,  # {"bench": [...], "team": [...]}，每项带胜率和排名
+            **self._fresh_match(),
+        }
+        self.strategy = strategy.shared()  # start() 时才在后台加载
+
+    @staticmethod
+    def _fresh_match() -> dict:
+        """一局里积累的选牌信息，新的一把清空。已选只来自玩家点选，不从画面猜。"""
+        return {
+            "picks": [],         # [{"id", "augment_id", "name", "bound_slot", "dynamic"}]，按点选顺序
+            "enemies": [],       # 玩家手动选的敌方英雄
+            "team": [],          # 选英雄阶段认出的我方英雄（可能含自己、可能不全）
+            "team_mine": None,
+            # 最近一次三选一：关掉后还能补点拿了哪张。{"slots", "names", "binds": {海克斯: 技能}, "pick": 已选 id}
+            "last_offer": None,
         }
 
     # ---------- 生命周期 ----------
@@ -223,6 +240,7 @@ class Engine:
         for name, fn in (("data", self._data_loop), ("observer", self._observer_loop),
                          ("vision", self._vision_loop)):
             threading.Thread(target=fn, name=name, daemon=True).start()
+        self.strategy.warm_up(self._reevaluate)
 
     def stop(self) -> None:
         self._stop.set()
@@ -238,6 +256,8 @@ class Engine:
         s["data"] = self.store.status()
         s["settings"] = {"show_winrate": self.settings.show_winrate, "badge_position": self.settings.badge_position,
                          "overlay_on_demand": self.on_demand()}
+        s["strategy_ready"] = self.strategy.available
+        s["strategy_status"] = self.strategy.status()
         s["hero"] = self.store.heroes.get(s["hero_id"] or "")
         s["candidates"] = [self.store.heroes.get(h, {"id": h}) for h in s["hero_candidates"]]
         return s
@@ -287,6 +307,86 @@ class Engine:
             offer["slots"][index] = augment_id
             offer["corrected"] = True
         self._reevaluate()
+
+    def record_pick(self, augment_id: str) -> None:
+        """玩家点了「这一轮拿了哪张」。同一轮再点别的是改选，不会多出一张。"""
+        with self._lock:
+            last = self.state.get("last_offer")
+            if not last or augment_id not in last["slots"]:
+                return
+            old = next((p for p in self.state["picks"] if p["id"] == last["pick"]), None)
+            if (old and old["augment_id"] == augment_id) or any(
+                    p["augment_id"] == augment_id for p in self.state["picks"]):
+                return
+            self._pick_seq = getattr(self, "_pick_seq", 0) + 1
+            pick = {"id": self._pick_seq, "augment_id": augment_id,
+                    "name": last["names"].get(augment_id) or augment_id,
+                    "bound_slot": last["binds"].get(augment_id), "dynamic": self.strategy.is_dynamic(augment_id)}
+            if old:
+                self.state["picks"][self.state["picks"].index(old)] = pick
+            else:
+                self.state["picks"].append(pick)
+            last["pick"] = pick["id"]
+        self._reevaluate()
+
+    def remove_pick(self, pick_id: int) -> None:
+        with self._lock:
+            self.state["picks"] = [p for p in self.state["picks"] if p["id"] != pick_id]
+            last = self.state.get("last_offer")
+            if last and last["pick"] == pick_id:
+                last["pick"] = None
+        self._reevaluate()
+
+    def set_pick_slot(self, pick_id: int, slot: str | None) -> None:
+        """已选的动态牌强化哪个技能（Q/W/E/R），None = 不知道。"""
+        with self._lock:
+            for p in self.state["picks"]:
+                if p["id"] == pick_id:
+                    p["bound_slot"] = slot if slot in BIND_SLOTS else None
+        self._reevaluate()
+
+    def set_offer_slot(self, augment_id: str, slot: str | None) -> None:
+        """这一屏的动态牌强化哪个技能；已经点选过这张的话一起改。"""
+        slot = slot if slot in BIND_SLOTS else None
+        with self._lock:
+            last = self.state.get("last_offer")
+            if not last or augment_id not in last["slots"]:
+                return
+            last["binds"][augment_id] = slot
+            for p in self.state["picks"]:
+                if p["id"] == last["pick"] and p["augment_id"] == augment_id:
+                    p["bound_slot"] = slot
+        self._reevaluate()
+
+    def set_enemies(self, hero_keys) -> None:
+        """敌方阵容（手动选，最多 5 个）；认不出的、重复的忽略。"""
+        ids = list(dict.fromkeys(h for h in map(self.store.resolve_hero, hero_keys) if h))
+        self._set(enemies=ids[:strategy.MAX_ENEMIES])
+        self._reevaluate()
+
+    def _allies(self) -> list[str]:
+        """选英雄阶段认出的队友，不含自己。分不清哪个是自己时按未知，不猜。"""
+        mine = {self.state.get("hero_id"), self.state.get("team_mine")}
+        out = [h for h in self.state.get("team") or [] if h not in mine]
+        return out if len(out) <= strategy.MAX_ALLIES else []
+
+    def _remember_offer(self, offer: dict, ev: dict) -> None:
+        """记下最近一次三选一（调用方持锁）。刷新只是换了这一屏，不算新的一轮已选。"""
+        slots = list(offer["slots"])
+        if not any(slots):
+            return
+        last = self.state.get("last_offer")
+        names = {r["augment_id"]: r.get("name") for r in ev["slots"] if r.get("augment_id")}
+        if last and last["slots"] == slots:
+            last["names"] = names
+            return
+        pick = next((p for p in self.state.get("picks") or [] if last and p["id"] == last["pick"]), None)
+        # 点过的牌还在屏上，或只是多认出/少认出一张：仍是同一轮
+        same = bool(pick) and (pick["augment_id"] in slots or (
+            len(last["slots"]) == len(slots) and all(a == b or not a or not b for a, b in zip(last["slots"], slots))))
+        self.state["last_offer"] = {
+            "slots": slots, "names": names, "pick": pick["id"] if same else None,
+            "binds": {a: s for a, s in (last or {}).get("binds", {}).items() if a in slots}}
 
     def rescan(self) -> None:
         with self._lock:
@@ -533,6 +633,8 @@ class Engine:
         self._set(champ_select=cs or None)
         if cs is False:  # 不在选英雄界面
             return
+        if cs and cs.get("team"):  # 换过英雄以最近一次为准
+            self._set(team=[t["hero_id"] for t in cs["team"]], team_mine=cs.get("mine"))
         if self._manual_hero:
             return
         if cs and cs.get("mine"):
@@ -645,7 +747,7 @@ class Engine:
             self._last_eval_log = None
             self._evaluation_revision += 1
             self.state.update(hero_id=None, hero_source=None, hero_candidates=[],
-                              offer=None, evaluation=None)
+                              offer=None, evaluation=None, **self._fresh_match())
 
     def _on_game_end(self) -> None:
         self._clear_selection()
@@ -1261,10 +1363,14 @@ class Engine:
             offer = next_offer if next_offer is not None else previous
             hid = self.state.get("hero_id")
             slots = list(offer["slots"]) if offer else None
+            last = self.state.get("last_offer") or {}
+            match = copy.deepcopy({"picks": self.state.get("picks") or [], "allies": self._allies(),
+                                   "enemies": self.state.get("enemies") or [], "binds": last.get("binds") or {}})
         if not offer:
             return None
         with getattr(self.store, "_lock", nullcontext()):
             ev = recommend.evaluate(self.store, hid, slots, self.settings.smoothing_games)
+        ev = self.strategy.apply(ev, **match)  # 不可用时原样返回；不占数据锁和状态锁
         context = offer.get("_scan_context")
         if context and (invalid := self._scan_invalid_reason(context)):
             self._discard_scan(self._detector, context, invalid)
@@ -1278,7 +1384,8 @@ class Engine:
                     or offer["slots"] != slots):
                 return None
             self.state.update(offer=offer, evaluation=ev)
-        key = (hid, tuple(slots), offer.get("pending_columns"), offer.get("color_rejected"))
+            self._remember_offer(offer, ev)
+        key = (hid, tuple(slots), ev.get("best_index"), offer.get("pending_columns"), offer.get("color_rejected"))
         if key != self._last_eval_log:
             self._last_eval_log = key
             log.info("三选一（%s）：%s｜%s", (self.store.heroes.get(str(hid)) or {}).get("name") or "未识别英雄",

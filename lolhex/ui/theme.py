@@ -49,6 +49,9 @@ QMainWindow#main QPushButton[primary="true"], QDialog QPushButton:default {
 QMainWindow#main QPushButton[primary="true"]:hover, QDialog QPushButton:default:hover { background: %(ACCENT_DARK)s; border-color: %(ACCENT_DARK)s; color: white; }
 QMainWindow#main QPushButton[primary="true"]:disabled { background: #a9c1ee; border-color: #a9c1ee; color: white; }
 QDialog QPushButton { min-width: 64px; }
+QMainWindow#main QPushButton[slot="true"] { padding: 2px 0; min-width: 28px; max-width: 28px; }
+QMainWindow#main QPushButton[slot="true"]:checked, QMainWindow#main QPushButton[picked="true"] {
+    background: #e1ebfb; color: %(ACCENT_DARK)s; border-color: %(ACCENT)s; }
 
 QMainWindow#main QLineEdit, QMainWindow#main QComboBox, QDialog QLineEdit {
     background: %(CARD)s; color: %(TEXT)s; border: 1px solid %(FIELD)s; border-radius: 6px; padding: 3px 9px; min-height: 20px;

@@ -30,6 +30,7 @@ from .badgepos import POSITIONS as BADGE_POSITIONS, BadgePosPreview
 from . import buildview
 from .data_status import data_status_html
 from .herosearch import hero_completer
+from .strategyview import SlotRow, StrategyPanel
 
 RARITY_CN = {"silver": "白银", "gold": "黄金", "prismatic": "棱彩"}
 # 云控强制设置时提示用的名字
@@ -37,7 +38,7 @@ SETTING_NAMES = {"idle_ocr_guard": "空闲时减少识别开销", "overlay_on_de
                  "badge_position": "三选一标签", "speed": "识别频率",
                  "check_data_updates": "自动获取最新海克斯数据", "game_lang": "游戏语言", "data_band": "参考分数段"}
 VERDICT_CN = {"best": ("首选", "#2e9d5b"), "ok": ("可选", "#3b7dd8"), "reroll": ("可考虑刷新", "#d0533f"),
-              "unknown": ("未知", "#888"), "nodata": ("无数据", "#888")}
+              "unknown": ("未知", "#888"), "nodata": ("无数据", "#888"), "conflict": ("有冲突，别拿", "#c62828")}
 PHASE_CN = {None: "未检测到英雄联盟", "client": "客户端（选英雄界面会自动识别英雄）", "ingame": "对局中"}
 VISION_CN = {"idle": "待机", "paused": "游戏不在前台，暂停", "scanning": "扫描中"}
 SAVED_TEXT = "<span style='color:#2e9d5b'>已保存</span>"
@@ -377,21 +378,30 @@ class MainWindow(QMainWindow):
         self.offer_advice = QLabel("未在选海克斯")
         self.offer_advice.setWordWrap(True)
         l2.addWidget(self.offer_advice)
+        self.strategy_panel = StrategyPanel(engine)  # 没有策略模块时整块不显示
+        l2.addWidget(self.strategy_panel.reason)
         grid = QGridLayout()
-        self.offer_cards, self.offer_frames = [], []
+        self.offer_cards, self.offer_frames, self.offer_slots = [], [], []
         for i in range(4):  # 第 4 格只在四选一时显示
             lab = QLabel()
             lab.setTextFormat(Qt.RichText)
             lab.setWordWrap(True)
             lab.setAlignment(Qt.AlignTop)
-            lab.setMinimumWidth(170)
+            lab.setMinimumWidth(150)  # 三张在最小内容宽度 640 里放得下，不出横向滚动条
             fr = _card()
-            _card_layout(fr).addWidget(lab)
+            frl = _card_layout(fr)
+            frl.addWidget(lab, 1)
+            pick = SlotRow(self._pick_slot)
+            frl.addWidget(pick)
+            self.offer_slots.append(pick)
             grid.addWidget(fr, 0, i)
             fr.setVisible(i < 3)
             self.offer_cards.append(lab)
             self.offer_frames.append(fr)
+        for i in range(3):
+            grid.setColumnStretch(i, 1)  # 三张等宽；第 4 列平时藏着，不给它留地方
         l2.addLayout(grid)
+        l2.addWidget(self.strategy_panel)
         btns = QHBoxLayout()
         b1 = QPushButton("重新识别")
         b1.clicked.connect(self.engine.rescan)
@@ -400,9 +410,17 @@ class MainWindow(QMainWindow):
         btns.addWidget(b1)
         btns.addWidget(b2)
         btns.addStretch(1)
+        self.strategy_state = theme.mark(QLabel(), muted=True)  # 看得出现在是机制建议还是只按胜率
+        btns.addWidget(self.strategy_state)
         l2.addLayout(btns)
         l2.addStretch(1)
-        self.tabs.addTab(w2, "海克斯选择")
+        # 具体建议比三张卡长：和出装页一样放进滚动区，不把别的页和窗口撑高
+        w2_scroll = QScrollArea()
+        w2_scroll.setWidget(w2)
+        w2_scroll.setWidgetResizable(True)
+        w2_scroll.setFrameShape(QFrame.NoFrame)
+        w2_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.tabs.addTab(w2_scroll, "海克斯选择")
 
         self.tabs.addTab(self._settings_tab(), "设置")
         lay.addWidget(self.tabs, 1)
@@ -1293,6 +1311,12 @@ class MainWindow(QMainWindow):
             self.tab_hero.setText("<span style='color:#777'>还没有选英雄</span>")
         self._render_offer(snap.get("evaluation"), show_win,
                            (snap.get("offer") or {}).get("pending_columns"))
+        self.strategy_state.setText("机制建议：" + (snap.get("strategy_status") or "未启用，只按胜率推荐"))
+        self.strategy_panel.update_from(snap)
+
+    def _pick_slot(self, aid: str, slot: str | None) -> None:
+        self.engine.set_offer_slot(aid, slot)
+        self.refresh()
 
     def _hero_html(self, d, show_win) -> str:
         out = buildview.lines(d, self.engine.icons, show_win, size=28)
@@ -1314,6 +1338,8 @@ class MainWindow(QMainWindow):
             self.offer_advice.setText("<span style='color:#777'>未在选海克斯</span>")
             for lab in self.offer_cards:
                 lab.setText("")
+            for row in getattr(self, "offer_slots", ()):
+                row.show_for(None)
             return
         waiting = any(pending or ())
         pk = recommend.pentakill_text(ev.get("pentakill")) if not waiting else ""
@@ -1322,6 +1348,8 @@ class MainWindow(QMainWindow):
                                   + (f"<br><span style='color:#7a4fd0'>{escape(pk)}</span>" if pk else ""))
         for i, fr in enumerate(getattr(self, "offer_frames", ())):
             fr.setVisible(i < max(3, len(ev["slots"])))
+        for i, row in enumerate(getattr(self, "offer_slots", ())):
+            row.show_for(ev["slots"][i] if i < len(ev["slots"]) and not waiting else None)
         for lab, r in zip(self.offer_cards, ev["slots"]):
             if pending and r["index"] < len(pending) and pending[r["index"]]:
                 lab.setText("<span style='color:#777'>识别中…</span>")
@@ -1348,6 +1376,8 @@ class MainWindow(QMainWindow):
                     warn = "⚠ 样本太少" if r.get("thin") == "too_few" else "样本偏少"
                     s += f" · <span style='color:#ff7a6b'>{warn}</span>"
                 lines.append(s)
+            if r.get("short"):
+                lines.append(f"<span style='color:{col if r['verdict'] == 'conflict' else '#1d2433'}'>{escape(r['short'])}</span>")
             lab.setText("<br>".join(lines))
 
     # ---------- 窗口行为 ----------

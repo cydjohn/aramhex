@@ -176,6 +176,14 @@ def pytest_configure(config):
 
 
 @pytest.fixture(autouse=True)
+def _no_strategy(monkeypatch):
+    """开发机上同级目录有 aramhex-strategy 时也不自动加载；要测策略的用例自己给引擎换一份。"""
+    from lolhex import strategy
+    monkeypatch.setenv(strategy.ENV, "off")
+    monkeypatch.setattr(strategy, "_shared", None)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_home(monkeypatch, tmp_path):
     """每个测试用自己的临时数据目录和空的云控缓存，不读开发机上真的 cloud.json / config.json。
     要固定目录的用例自己再 setenv 覆盖。"""

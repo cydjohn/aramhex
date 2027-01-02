@@ -38,7 +38,8 @@ log = logging.getLogger(__name__)
 RARITY_CN = {"silver": "白银", "gold": "黄金", "prismatic": "棱彩"}
 VERDICT = {"best": ("首选", QColor(95, 211, 141)), "ok": ("可选", QColor(98, 168, 255)),
            "reroll": ("可考虑刷新", QColor(255, 122, 107)), "unknown": ("未知", QColor(150, 150, 150)),
-           "nodata": ("无数据", QColor(150, 150, 150))}
+           "nodata": ("无数据", QColor(150, 150, 150)),
+           "conflict": ("有冲突，别拿", QColor(255, 74, 74))}  # 和已选的牌冲突（strategy.py）
 # 某张卡没认出的前几秒写「识别中」：多是三选一刚弹出、卡还在翻，字没读全，1–2 秒内就能认出（1.1.4）。
 # 过了这个时间还认不出（新卡、被挡住）才写「未知」
 READING_S = 2.0
@@ -313,9 +314,10 @@ class BadgeLayer(_Layer):
                 label = "识别中…"
             if r["verdict"] == "best" and r.get("sample_warning"):
                 label = "相对较好 · 仅供参考"
-            if r.get("basis") == "excluded":  # 尊我为王这类：写明原因，免得以为是助手没数据
+            conflict = r["verdict"] == "conflict"
+            if r.get("basis") == "excluded" and not conflict:  # 尊我为王这类：写明原因，免得以为是助手没数据
                 label = NODATA_NOTE
-            if r.get("thin") == "too_few":
+            if r.get("thin") == "too_few" and not conflict:
                 label = "样本太少 · 建议刷新"
             lines = []
             if r.get("score") is not None:
@@ -323,7 +325,7 @@ class BadgeLayer(_Layer):
                 if show_win and recommend.win_text(r):
                     s += " · " + recommend.win_text(r)
                 lines.append(s)
-            meta = []
+            meta = []  # 改提醒时和 _meta_notes 一起改
             if r.get("rarity") and r.get("rank"):
                 metric = "胜率" if r.get("rank_basis") == "hero_rarity_win_rate" else ""
                 meta.append(f"{RARITY_CN.get(r['rarity'], '')}{metric}第{r['rank']}/{r.get('rank_total') or '?'}")
@@ -337,6 +339,13 @@ class BadgeLayer(_Layer):
                 meta.insert(0, "样本偏少")
             if not ev.get("hero_id"):  # 只在浮窗里写的话进游戏 5 秒就收起，玩家常常不知道是按全英雄算的
                 meta.insert(0, "未识别英雄 · 按全英雄数据")
+            short = r.get("short")
+            if short and (conflict or r.get("score") is not None):
+                # 机制理由顶掉名次和层级那段，不多占一行。提醒优先：一起放不下就只写提醒；冲突必须写出来
+                notes = self._meta_notes(ev, r)
+                both = " · ".join([short, *notes] if conflict else [*notes, short])
+                fits = fm_small.horizontalAdvance(both) + 16 <= max(170.0, x1 - x0)
+                meta = [both] if not notes or fits else [short] if conflict else notes
             if meta:
                 lines.append(" · ".join(meta))
             # 标题框只是标题文字那么宽（还没校准时）：字长的（尊我为王那句）按字撑开，不让底框比字窄
@@ -365,6 +374,20 @@ class BadgeLayer(_Layer):
             result.append((r, label, color, lines, rect, hr, cx, y0, yc))
         return result
 
+    @staticmethod
+    def _meta_notes(ev, r) -> list[str]:
+        """第二行里数据可信度的提醒（不含名次、层级）。"""
+        notes = []
+        if not ev.get("hero_id"):
+            notes.append("未识别英雄 · 按全英雄数据")
+        if r.get("thin") == "few" or r.get("sample_warning") and r.get("thin") != "too_few":
+            notes.append("样本偏少")
+        if r.get("basis") == "tier_only":
+            notes.append("按官方层级")
+        if r.get("basis") == "pbe" and r.get("pbe_games"):
+            notes.append(f"测试服 {r['pbe_games']} 局 胜率{_pct(r['pbe_win'])}")
+        return notes
+
     def paintEvent(self, _):
         snap = self.snapshot
         if not snap.get("evaluation") or not snap.get("offer"):
@@ -385,7 +408,7 @@ class BadgeLayer(_Layer):
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(10, 12, 16, 215))
             p.drawRoundedRect(rect, 6, 6)
-            p.setPen(QPen(color, 2 if r["verdict"] == "best" else 1))
+            p.setPen(QPen(color, 2 if r["verdict"] in ("best", "conflict") else 1))
             p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), 6, 6)
             p.setFont(f_big)
